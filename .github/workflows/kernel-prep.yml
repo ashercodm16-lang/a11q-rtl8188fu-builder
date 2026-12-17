@@ -46,6 +46,31 @@ jobs:
             fi
           done
 
+      
+      - name: Diagnose kernel release suffix
+        working-directory: kernel
+        run: |
+          echo "===== CONFIG LOCALVERSION ====="
+          grep -E '^CONFIG_LOCALVERSION(_AUTO)?=' out/.config || true
+
+          echo
+          echo "===== GIT DESCRIPTION ====="
+          git describe --tags --always --dirty || true
+
+          echo
+          echo "===== SETLOCALVERSION DEFAULT ====="
+          scripts/setlocalversion .
+
+          echo
+          echo "===== SETLOCALVERSION WITH KERNELSU ====="
+          LOCALVERSION=-KernelSU scripts/setlocalversion .
+
+          echo
+          echo "===== KERNEL RELEASE COMPARISON ====="
+          make O=out ARCH=arm64 kernelrelease
+          make O=out ARCH=arm64 LOCALVERSION=-KernelSU kernelrelease
+
+
           echo "===== SETLOCALVERSION SCRIPT ====="
           grep -nE 'LOCALVERSION|KernelSU|scm_version' \
             scripts/setlocalversion || true
