@@ -8,128 +8,167 @@ on:
       - "a11-running.config"
       - ".github/workflows/kernel-prep.yml"
 
+permissions:
+  contents: read
+
 jobs:
   kernel-prep:
     runs-on: ubuntu-24.04
 
     steps:
+      # 1. Checkout builder repository
       - name: Checkout builder repository
         uses: actions/checkout@v4
 
+      # 2. Install host build dependencies
       - name: Install build dependencies
         run: |
+          set -e
+
           sudo apt-get update
+
           sudo apt-get install -y \
             git make gcc g++ bc bison flex \
-            libssl-dev libelf-dev python3
+            libssl-dev libelf-dev python3 file \
+            perl rsync cpio
 
+      # 3. Clone exact kernel source
       - name: Clone exact A11 kernel source
         run: |
+          set -e
+
           git clone \
             --branch v1.0-stable-ksu-next \
             https://github.com/ifoodplayer/android_kernel_samsung_sdm450.git \
             kernel
-      
-      - name: Inspect kernel localversion sources
-        working-directory: kernel
-        run: |
-          echo "===== LOCALVERSION FILES ====="
-          find . -maxdepth 2 -type f \
-            -name 'localversion*' -print
 
-          echo "===== LOCALVERSION CONTENTS ====="
-          for f in localversion*; do
-            if [ -f "$f" ]; then
-              echo "--- $f ---"
-              cat "$f"
-              echo
-            fi
-          done
-
-      
-      - name: Diagnose kernel release suffix
-        working-directory: kernel
-        run: |
-          echo "===== CONFIG LOCALVERSION ====="
-          grep -E '^CONFIG_LOCALVERSION(_AUTO)?=' out/.config || true
-
-          echo
-          echo "===== GIT DESCRIPTION ====="
-          git describe --tags --always --dirty || true
-
-          echo
-          echo "===== SETLOCALVERSION DEFAULT ====="
-          scripts/setlocalversion .
-
-          echo
-          echo "===== SETLOCALVERSION WITH KERNELSU ====="
-          LOCALVERSION=-KernelSU scripts/setlocalversion .
-
-          echo
-          echo "===== KERNEL RELEASE COMPARISON ====="
-          make O=out ARCH=arm64 kernelrelease
-          make O=out ARCH=arm64 LOCALVERSION=-KernelSU kernelrelease
-
-
-          echo "===== SETLOCALVERSION SCRIPT ====="
-          grep -nE 'LOCALVERSION|KernelSU|scm_version' \
-            scripts/setlocalversion || true
-
-          echo "===== KERNELSU REFERENCES ====="
-          grep -RInE 'KernelSU|LOCALVERSION' \
-            --include='Makefile' \
-            --include='*.mk' \
-            --include='build_kernel.sh' \
-            . 2>/dev/null | head -100
-
+      # 4. Verify exact kernel commit
       - name: Verify kernel source commit
         working-directory: kernel
         run: |
-          git rev-parse HEAD
-          test "$(git rev-parse HEAD)" = \
-          "182f7eef5a8a89c09ea773c79a6b8a6ffe4e4d99"
+          set -e
 
+          EXPECTED="182f7eef5a8a89c09ea773c79a6b8a6ffe4e4d99"
+          ACTUAL="$(git rev-parse HEAD)"
+
+          echo "===== EXPECTED COMMIT ====="
+          echo "$EXPECTED"
+
+          echo "===== ACTUAL COMMIT ====="
+          echo "$ACTUAL"
+
+          test "$ACTUAL" = "$EXPECTED"
+
+          echo "Kernel source commit verified."
+
+      # 5. Initialize compiler submodules
       - name: Initialize compiler submodules
         working-directory: kernel
         run: |
+          set -e
+
           git submodule sync --recursive
           git submodule update --init --recursive
+
+          echo "===== SUBMODULE STATUS ====="
           git submodule status
+
+          echo "===== TOOLCHAIN DIRECTORY ====="
           ls -lah toolchain/bin/
 
+      # 6. Verify ARM64 compiler
       - name: Verify ARM64 compiler
         working-directory: kernel
         run: |
-          COMPILER=toolchain/bin/aarch64-linux-android-gcc
+          set -e
+
+          COMPILER="toolchain/bin/aarch64-linux-android-gcc"
 
           if [ ! -x "$COMPILER" ]; then
-            echo "ERROR: Expected ARM64 compiler is missing."
+            echo "ERROR: ARM64 GCC compiler is missing."
             exit 1
           fi
 
+          echo "===== COMPILER FILE ====="
           file "$COMPILER"
+
+          echo "===== COMPILER VERSION ====="
           "$COMPILER" --version
 
+          echo "ARM64 compiler verified."
+
+      # 7. Inspect localversion source files
+      - name: Inspect kernel localversion sources
+        working-directory: kernel
+        run: |
+          set -e
+
+          echo "===== LOCALVERSION FILES ====="
+
+          find . -maxdepth 2 -type f \
+            -name 'localversion*' -print
+
+          echo
+          echo "===== LOCALVERSION CONTENTS ====="
+
+          find . -maxdepth 2 -type f \
+            -name 'localversion*' \
+            -exec sh -c '
+              for f do
+                echo "--- $f ---"
+                cat "$f"
+                echo
+              done
+            ' sh {} +
+
+          echo
+          echo "===== BUILD SCRIPT REFERENCES ====="
+
+          grep -nE 'LOCALVERSION|KernelSU|setlocalversion' \
+            build_kernel.sh Makefile 2>/dev/null || true
+
+      # 8. Load actual running kernel configuration
       - name: Load actual running kernel config
         run: |
-          test -s a11-running.config
+          set -e
+
+          if [ ! -s a11-running.config ]; then
+            echo "ERROR: a11-running.config is missing or empty."
+            exit 1
+          fi
+
           mkdir -p kernel/out
+
           cp a11-running.config kernel/out/.config
 
+          echo "===== CONFIG FILE ====="
+          ls -lh kernel/out/.config
+
+      # 9. Normalize and validate kernel configuration
       - name: Validate kernel configuration
         working-directory: kernel
         run: |
-          make O=out ARCH=arm64 olddefconfig
+          set -e
 
-          echo "===== KERNEL RELEASE ====="
-          make O=out ARCH=arm64 kernelrelease
+          CROSS_COMPILE="$GITHUB_WORKSPACE/kernel/toolchain/bin/aarch64-linux-android-"
 
+          echo "===== RUN OLDDEFCONFIG ====="
+
+          make O=out \
+            ARCH=arm64 \
+            CROSS_COMPILE="$CROSS_COMPILE" \
+            olddefconfig
+
+          echo
           echo "===== REQUIRED CONFIGURATION ====="
-          grep -E \
-          '^(CONFIG_MODULES|CONFIG_MODVERSIONS|CONFIG_CFG80211|CONFIG_MAC80211|CONFIG_WLAN|CONFIG_USB|CONFIG_MODULE_SIG|CONFIG_MODULE_SIG_FORCE|CONFIG_MODULE_SIG_ALL|CONFIG_MODULE_SIG_HASH)=' \
-          out/.config || true
 
+          grep -E \
+            '^(CONFIG_MODULES|CONFIG_MODVERSIONS|CONFIG_CFG80211|CONFIG_MAC80211|CONFIG_WLAN|CONFIG_USB|CONFIG_MODULE_SIG|CONFIG_MODULE_SIG_FORCE|CONFIG_MODULE_SIG_ALL|CONFIG_MODULE_SIG_HASH|CONFIG_LOCALVERSION|CONFIG_LOCALVERSION_AUTO)=' \
+            out/.config || true
+
+          echo
           echo "===== REQUIRED CONFIG CHECK ====="
+
           for setting in \
             CONFIG_MODULES \
             CONFIG_MODVERSIONS \
@@ -137,13 +176,90 @@ jobs:
             CONFIG_WLAN \
             CONFIG_USB
           do
-            grep -qx "${setting}=y" out/.config || {
+            if ! grep -qx "${setting}=y" out/.config; then
               echo "ERROR: ${setting} is not enabled."
               exit 1
-            }
+            fi
           done
 
+          echo "Required configuration verified."
+
+      # 10. Prepare kernel metadata
+      - name: Prepare kernel metadata
+        working-directory: kernel
+        run: |
+          set -e
+
+          CROSS_COMPILE="$GITHUB_WORKSPACE/kernel/toolchain/bin/aarch64-linux-android-"
+
+          echo "===== PREPARE KERNEL ====="
+
+          make O=out \
+            ARCH=arm64 \
+            CROSS_COMPILE="$CROSS_COMPILE" \
+            prepare
+
+          echo "Kernel preparation completed."
+
+      # 11. Diagnose kernel release suffix
+      - name: Diagnose kernel release suffix
+        working-directory: kernel
+        run: |
+          set -e
+
+          CROSS_COMPILE="$GITHUB_WORKSPACE/kernel/toolchain/bin/aarch64-linux-android-"
+
+          echo "===== CONFIG LOCALVERSION ====="
+
+          grep -E '^CONFIG_LOCALVERSION(_AUTO)?=' \
+            out/.config || true
+
+          echo
+          echo "===== GIT DESCRIPTION ====="
+
+          git describe --tags --always --dirty
+
+          echo
+          echo "===== SETLOCALVERSION DEFAULT ====="
+
+          scripts/setlocalversion .
+
+          echo
+          echo "===== SETLOCALVERSION WITH KERNELSU ====="
+
+          LOCALVERSION=-KernelSU scripts/setlocalversion .
+
+          echo
+          echo "===== KERNEL RELEASE DEFAULT ====="
+
+          make O=out \
+            ARCH=arm64 \
+            CROSS_COMPILE="$CROSS_COMPILE" \
+            kernelrelease
+
+          echo
+          echo "===== KERNEL RELEASE WITH KERNELSU ====="
+
+          make O=out \
+            ARCH=arm64 \
+            CROSS_COMPILE="$CROSS_COMPILE" \
+            LOCALVERSION=-KernelSU \
+            kernelrelease
+
+      # 12. Report results
       - name: Report preparation result
         run: |
-          echo "Kernel source and compiler validation completed."
-          echo "No kernel image or driver was installed."
+          echo "=================================="
+          echo "A11 KERNEL PREPARATION COMPLETED"
+          echo "=================================="
+
+          echo "Kernel source commit verified."
+          echo "Compiler initialized and verified."
+          echo "Running kernel config loaded."
+          echo "Kernel metadata prepared."
+          echo "Localversion diagnostics completed."
+
+          echo
+          echo "No kernel image was installed."
+          echo "No driver module was installed."
+          echo "No boot partition was modified."
