@@ -24,6 +24,7 @@ jobs:
       HOSTCFLAGS: -fcommon
 
     steps:
+
       # 1. Checkout builder repository
       - name: Checkout builder repository
         uses: actions/checkout@v4
@@ -31,7 +32,7 @@ jobs:
       # 2. Install build dependencies
       - name: Install dependencies
         run: |
-          set -e
+          set -euo pipefail
 
           sudo apt-get update
 
@@ -55,34 +56,34 @@ jobs:
             zip \
             dwarves
 
-      # 3. Verify running kernel configuration
+      # 3. Verify runtime kernel configuration
       - name: Verify A11 running kernel config
         run: |
-          set -e
+          set -euo pipefail
 
-          test -s a11-running.config
+          CONFIG="$GITHUB_WORKSPACE/a11-running.config"
+
+          test -s "$CONFIG"
 
           echo "===== DEVICE CONFIGURATION ====="
 
           grep -E \
             '^(CONFIG_MODULES|CONFIG_MODVERSIONS|CONFIG_CFG80211|CONFIG_USB|CONFIG_MODULE_SIG|CONFIG_MODULE_SIG_FORCE|CONFIG_MODULE_SIG_ALL)=' \
-            a11-running.config || true
+            "$CONFIG" || true
 
-          grep -q '^CONFIG_MODULES=y' a11-running.config
-          grep -q '^CONFIG_MODVERSIONS=y' a11-running.config
-          grep -q '^CONFIG_CFG80211=y' a11-running.config
-          grep -q '^CONFIG_USB=y' a11-running.config
+          grep -q '^CONFIG_MODULES=y' "$CONFIG"
+          grep -q '^CONFIG_MODVERSIONS=y' "$CONFIG"
+          grep -q '^CONFIG_CFG80211=y' "$CONFIG"
+          grep -q '^CONFIG_USB=y' "$CONFIG"
 
-          echo "Running kernel configuration verified."
+          echo "Runtime configuration verified."
 
       # 4. Clone exact kernel source
       - name: Clone exact Samsung kernel source
         run: |
-          set -e
+          set -euo pipefail
 
-          git clone \
-            "$KERNEL_REPO" \
-            kernel
+          git clone "$KERNEL_REPO" kernel
 
           cd kernel
 
@@ -90,17 +91,17 @@ jobs:
 
           ACTUAL_COMMIT=$(git rev-parse HEAD)
 
-          echo "Expected: $KERNEL_COMMIT"
-          echo "Actual:   $ACTUAL_COMMIT"
+          echo "Expected kernel commit: $KERNEL_COMMIT"
+          echo "Actual kernel commit:   $ACTUAL_COMMIT"
 
           test "$ACTUAL_COMMIT" = "$KERNEL_COMMIT"
 
           echo "Kernel source verified."
 
-      # 5. Initialize compiler submodules
+      # 5. Initialize ARM64 compiler
       - name: Initialize ARM64 toolchain
         run: |
-          set -e
+          set -euo pipefail
 
           cd kernel
 
@@ -115,10 +116,10 @@ jobs:
 
           "${CROSS}gcc" --version
 
-      # 6. Prepare kernel configuration
+      # 6. Prepare matching kernel configuration
       - name: Prepare matching kernel configuration
         run: |
-          set -e
+          set -euo pipefail
 
           mkdir -p kernel/out
 
@@ -128,7 +129,7 @@ jobs:
 
           CROSS="$(pwd)/toolchain/bin/aarch64-linux-android-"
 
-          make \
+          make --no-print-directory \
             O=out \
             ARCH=arm64 \
             CROSS_COMPILE="$CROSS" \
@@ -150,18 +151,18 @@ jobs:
 
           echo "Kernel configuration validated."
 
-      # 7. Prepare kernel build system
+      # 7. Prepare kernel and host scripts
       - name: Prepare kernel build system
         run: |
-          set -e
+          set -euo pipefail
 
           cd kernel
 
           CROSS="$(pwd)/toolchain/bin/aarch64-linux-android-"
 
-          echo "===== PREPARE ====="
+          echo "===== KERNEL PREPARE ====="
 
-          make \
+          make --no-print-directory \
             O=out \
             ARCH=arm64 \
             CROSS_COMPILE="$CROSS" \
@@ -170,9 +171,9 @@ jobs:
             HOSTCFLAGS=-fcommon \
             prepare
 
-          echo "===== BUILD HOST SCRIPTS ====="
+          echo "===== HOST SCRIPTS ====="
 
-          make \
+          make --no-print-directory \
             O=out \
             ARCH=arm64 \
             CROSS_COMPILE="$CROSS" \
@@ -181,36 +182,49 @@ jobs:
             HOSTCFLAGS=-fcommon \
             scripts
 
-          echo "Kernel scripts prepared successfully."
+          echo "Kernel preparation successful."
 
       # 8. Verify exact kernel release
       - name: Verify kernel release
         run: |
-          set -e
+          set -euo pipefail
 
           cd kernel
 
           CROSS="$(pwd)/toolchain/bin/aarch64-linux-android-"
 
-          RELEASE=$(make \
-            O=out \
-            ARCH=arm64 \
-            CROSS_COMPILE="$CROSS" \
-            LOCALVERSION=-KernelSU+ \
-            HOSTCFLAGS=-fcommon \
-            kernelrelease)
+          echo "===== VERIFYING KERNEL RELEASE ====="
 
-          echo "Expected phone kernel: 4.9.186-KernelSU+"
-          echo "Built kernel release: $RELEASE"
+          RELEASE=$(
+            make -s --no-print-directory \
+              O=out \
+              ARCH=arm64 \
+              CROSS_COMPILE="$CROSS" \
+              LOCALVERSION=-KernelSU+ \
+              HOSTCFLAGS=-fcommon \
+              kernelrelease
+          )
 
-          test "$RELEASE" = "4.9.186-KernelSU+"
+          RELEASE="$(printf '%s' "$RELEASE" | tr -d '\r\n')"
 
-          echo "$RELEASE" > ../kernel-release.txt
+          EXPECTED="4.9.186-KernelSU+"
 
-      # 9. Full kernel build
+          echo "Expected: $EXPECTED"
+          echo "Actual:   $RELEASE"
+
+          if [ "$RELEASE" != "$EXPECTED" ]; then
+            echo "ERROR: Kernel release mismatch."
+            exit 1
+          fi
+
+          printf '%s\n' "$RELEASE" > ../kernel-release.txt
+
+          echo "Kernel release verified."
+
+      # 9. Full matching kernel build
       - name: Build matching kernel and Module.symvers
         run: |
-          set -e
+          set -euo pipefail
 
           cd kernel
 
@@ -221,7 +235,7 @@ jobs:
 
           echo "===== FULL KERNEL BUILD ====="
 
-          make -j2 \
+          make -j2 --no-print-directory \
             -C "$(pwd)" \
             O="$(pwd)/out" \
             ARCH=arm64 \
@@ -232,7 +246,7 @@ jobs:
             DTC_EXT="$DTC" \
             CONFIG_BUILD_ARM64_DT_OVERLAY=y
 
-          echo "===== KERNEL BUILD OUTPUTS ====="
+          echo "===== VERIFY KERNEL OUTPUTS ====="
 
           test -s out/Module.symvers
           test -s out/vmlinux
@@ -243,14 +257,14 @@ jobs:
             out/vmlinux \
             out/arch/arm64/boot/Image
 
-          echo "Kernel build successful."
+          echo "Full kernel build successful."
 
-      # 10. Verify Module.symvers
+      # 10. Validate Module.symvers
       - name: Validate Module.symvers
         run: |
-          set -e
+          set -euo pipefail
 
-          SYMVERS=kernel/out/Module.symvers
+          SYMVERS="$GITHUB_WORKSPACE/kernel/out/Module.symvers"
 
           test -s "$SYMVERS"
 
@@ -259,14 +273,12 @@ jobs:
           wc -l "$SYMVERS"
           ls -lh "$SYMVERS"
 
-      # 11. Clone exact RTL8188FU driver
+      # 11. Clone exact RTL8188FU source
       - name: Clone RTL8188FU driver
         run: |
-          set -e
+          set -euo pipefail
 
-          git clone \
-            "$DRIVER_REPO" \
-            driver
+          git clone "$DRIVER_REPO" driver
 
           cd driver
 
@@ -274,21 +286,21 @@ jobs:
 
           ACTUAL_COMMIT=$(git rev-parse HEAD)
 
-          echo "Expected: $DRIVER_COMMIT"
-          echo "Actual:   $ACTUAL_COMMIT"
+          echo "Expected driver commit: $DRIVER_COMMIT"
+          echo "Actual driver commit:   $ACTUAL_COMMIT"
 
           test "$ACTUAL_COMMIT" = "$DRIVER_COMMIT"
 
           echo "Driver source verified."
 
-      # 12. Verify driver configuration and firmware
+      # 12. Verify driver source and firmware
       - name: Verify RTL8188FU configuration
         run: |
-          set -e
+          set -euo pipefail
 
           cd driver
 
-          echo "===== DRIVER FEATURES ====="
+          echo "===== DRIVER CONFIGURATION ====="
 
           grep -nE \
             '^CONFIG_RTL8188F =|^CONFIG_USB_HCI =|^CONFIG_WIFI_MONITOR =' \
@@ -298,18 +310,20 @@ jobs:
           grep -q '^CONFIG_USB_HCI = y' Makefile
           grep -q '^CONFIG_WIFI_MONITOR = y' Makefile
 
+          grep -q 'obj-\$(CONFIG_RTL8188FU)' Makefile
+
           echo "===== FIRMWARE ====="
 
           test -s firmware/rtl8188fufw.bin
 
           ls -lh firmware/rtl8188fufw.bin
 
-          echo "Driver configuration verified."
+          echo "Driver source verified."
 
       # 13. Compile external RTL8188FU module
       - name: Compile RTL8188FU kernel module
         run: |
-          set -e
+          set -euo pipefail
 
           KERNEL_SRC="$GITHUB_WORKSPACE/kernel"
           KERNEL_OUT="$GITHUB_WORKSPACE/kernel/out"
@@ -317,12 +331,11 @@ jobs:
 
           CROSS="$KERNEL_SRC/toolchain/bin/aarch64-linux-android-"
 
-          test -s "$KERNEL_OUT/Module.symvers"
           test -s "$KERNEL_OUT/.config"
+          test -s "$KERNEL_OUT/Module.symvers"
 
           export ARCH=arm64
           export CROSS_COMPILE="$CROSS"
-          export LOCALVERSION=-KernelSU+
           export KCFLAGS=-mno-android
           export HOSTCFLAGS=-fcommon
 
@@ -331,11 +344,11 @@ jobs:
           echo "Kernel source: $KERNEL_SRC"
           echo "Kernel output: $KERNEL_OUT"
           echo "Driver source: $DRIVER_SRC"
-          echo "Compiler: ${CROSS}gcc"
+          echo "Cross compiler: ${CROSS}gcc"
 
-          echo "===== COMPILING EXTERNAL MODULE ====="
+          echo "===== EXTERNAL MODULE BUILD ====="
 
-          make \
+          make --no-print-directory \
             -C "$KERNEL_SRC" \
             O="$KERNEL_OUT" \
             M="$DRIVER_SRC" \
@@ -347,18 +360,24 @@ jobs:
             CONFIG_RTL8188FU=m \
             modules
 
-          echo "===== DRIVER BUILD RESULT ====="
+          echo "===== SEARCHING FOR MODULE ====="
 
           find "$DRIVER_SRC" -type f -name '*.ko' -print
 
-          test -s "$DRIVER_SRC/rtl8188fu.ko"
+          MODULE="$DRIVER_SRC/rtl8188fu.ko"
+
+          if [ ! -s "$MODULE" ]; then
+            echo "ERROR: rtl8188fu.ko was not generated."
+            find "$DRIVER_SRC" -type f -name '*.ko' -ls
+            exit 1
+          fi
 
           echo "RTL8188FU module compiled."
 
-      # 14. Verify module architecture and vermagic
+      # 14. Verify module architecture, vermagic and USB ID
       - name: Verify compiled module
         run: |
-          set -e
+          set -euo pipefail
 
           cd driver
 
@@ -376,7 +395,7 @@ jobs:
 
           modinfo -F vermagic "$MODULE" | tee ../module-vermagic.txt
 
-          grep -q '4.9.186-KernelSU+' ../module-vermagic.txt
+          grep -Fq '4.9.186-KernelSU+' ../module-vermagic.txt
 
           echo "===== USB DEVICE ALIASES ====="
 
@@ -388,12 +407,12 @@ jobs:
 
           modinfo -F signer "$MODULE" || true
 
-          echo "Module architecture and USB alias verified."
+          echo "Module verification successful."
 
-      # 15. Collect firmware and diagnostic files
+      # 15. Prepare release package
       - name: Prepare release package
         run: |
-          set -e
+          set -euo pipefail
 
           mkdir -p release/firmware
           mkdir -p release/diagnostics
