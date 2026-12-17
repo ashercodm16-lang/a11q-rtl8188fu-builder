@@ -29,6 +29,33 @@ jobs:
             --branch v1.0-stable-ksu-next \
             https://github.com/ifoodplayer/android_kernel_samsung_sdm450.git \
             kernel
+      
+      - name: Inspect kernel localversion sources
+        working-directory: kernel
+        run: |
+          echo "===== LOCALVERSION FILES ====="
+          find . -maxdepth 2 -type f \
+            -name 'localversion*' -print
+
+          echo "===== LOCALVERSION CONTENTS ====="
+          for f in localversion*; do
+            if [ -f "$f" ]; then
+              echo "--- $f ---"
+              cat "$f"
+              echo
+            fi
+          done
+
+          echo "===== SETLOCALVERSION SCRIPT ====="
+          grep -nE 'LOCALVERSION|KernelSU|scm_version' \
+            scripts/setlocalversion || true
+
+          echo "===== KERNELSU REFERENCES ====="
+          grep -RInE 'KernelSU|LOCALVERSION' \
+            --include='Makefile' \
+            --include='*.mk' \
+            --include='build_kernel.sh' \
+            . 2>/dev/null | head -100
 
       - name: Verify kernel source commit
         working-directory: kernel
