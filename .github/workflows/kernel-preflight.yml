@@ -1,0 +1,98 @@
+
+name: A11Q Kernel Preflight
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  preflight:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+
+    steps:
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            git make bc bison flex libssl-dev \
+            libelf-dev python3 gcc g++ file
+
+      - name: Clone exact A11Q kernel source
+        run: |
+          git clone --depth 1 --single-branch \
+            --branch v1.0-stable-ksu-next \
+            https://github.com/ifoodplayer/android_kernel_samsung_sdm450.git \
+            kernel
+
+          cd kernel
+          echo "===== SOURCE COMMIT ====="
+          git rev-parse HEAD
+
+          echo "===== SUBMODULES ====="
+          git submodule status
+
+      - name: Inspect compiler toolchain
+        run: |
+          cd kernel
+
+          echo "===== TOOLCHAIN DIRECTORY ====="
+          ls -lah toolchain/bin/ 2>&1 || true
+
+          echo "===== EXPECTED COMPILER ====="
+          if [ -x toolchain/bin/aarch64-linux-android-gcc ]; then
+            toolchain/bin/aarch64-linux-android-gcc --version
+          else
+            echo "Expected GCC executable not found."
+          fi
+
+          echo "===== AVAILABLE AARCH64 COMPILERS ====="
+          find toolchain -type f \
+            \( -name '*aarch64*gcc' -o -name '*aarch64*clang' \) \
+            2>/dev/null | head -40
+
+      - name: Generate kernel configuration
+        run: |
+          cd kernel
+
+          mkdir -p "$RUNNER_TEMP/a11q-out"
+
+          make O="$RUNNER_TEMP/a11q-out" \
+            ARCH=arm64 \
+            m11q_open_defconfig
+
+          echo "===== GENERATED KERNEL CONFIG ====="
+          grep -E \
+            '^(CONFIG_MODULES=|CONFIG_MODVERSIONS=|CONFIG_CFG80211=|CONFIG_MAC80211=|CONFIG_WLAN=|CONFIG_USB=|CONFIG_MODULE_SIG=|CONFIG_MODULE_SIG_FORCE=|CONFIG_MODULE_SIG_ALL=|CONFIG_MODULE_SIG_HASH=)' \
+            "$RUNNER_TEMP/a11q-out/.config" || true
+
+          echo "===== MAC80211 STATUS ====="
+          grep 'CONFIG_MAC80211' \
+            "$RUNNER_TEMP/a11q-out/.config" || true
+
+      - name: Inspect driver source
+        run: |
+          git clone --depth 1 \
+            https://github.com/i2som/RTL8188FU.git driver
+
+          cd driver
+
+          echo "===== DRIVER COMMIT ====="
+          git rev-parse HEAD
+
+          echo "===== DRIVER MAKEFILE ====="
+          sed -n '1,240p' Makefile
+
+          echo "===== MONITOR MODE REFERENCES ====="
+          grep -RniE \
+            'CONFIG_WIFI_MONITOR|monitor mode|monitor_mode|cfg80211|mac80211' \
+            Makefile os_dep include 2>/dev/null | head -100
+
+      - name: Preflight summary
+        if: always()
+        run: |
+          echo "Preflight completed."
+          echo "No kernel image was flashed."
+          echo "No driver module was installed or loaded."
