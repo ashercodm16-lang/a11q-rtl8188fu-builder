@@ -20,44 +20,45 @@ jobs:
       - name: Checkout builder repository
         uses: actions/checkout@v4
 
-      # 2. Install host build dependencies
+      # 2. Install host dependencies
       - name: Install build dependencies
         run: |
-          set -e
+          set -euo pipefail
 
           sudo apt-get update
 
           sudo apt-get install -y \
             git make gcc g++ bc bison flex \
-            libssl-dev libelf-dev python3 file \
-            perl rsync cpio
+            libssl-dev libelf-dev libncurses-dev \
+            python3 file perl rsync cpio \
+            device-tree-compiler
 
       # 3. Clone exact kernel source
       - name: Clone exact A11 kernel source
         run: |
-          set -e
+          set -euo pipefail
 
           git clone \
             --branch v1.0-stable-ksu-next \
             https://github.com/ifoodplayer/android_kernel_samsung_sdm450.git \
             kernel
 
-      # 4. Verify exact kernel commit
+      # 4. Verify exact source commit
       - name: Verify kernel source commit
         working-directory: kernel
         run: |
-          set -e
+          set -euo pipefail
 
           EXPECTED="182f7eef5a8a89c09ea773c79a6b8a6ffe4e4d99"
           ACTUAL="$(git rev-parse HEAD)"
 
-          echo "===== EXPECTED COMMIT ====="
-          echo "$EXPECTED"
+          echo "Expected: $EXPECTED"
+          echo "Actual:   $ACTUAL"
 
-          echo "===== ACTUAL COMMIT ====="
-          echo "$ACTUAL"
-
-          test "$ACTUAL" = "$EXPECTED"
+          if [ "$ACTUAL" != "$EXPECTED" ]; then
+            echo "ERROR: Kernel source commit mismatch."
+            exit 1
+          fi
 
           echo "Kernel source commit verified."
 
@@ -65,7 +66,7 @@ jobs:
       - name: Initialize compiler submodules
         working-directory: kernel
         run: |
-          set -e
+          set -euo pipefail
 
           git submodule sync --recursive
           git submodule update --init --recursive
@@ -74,18 +75,19 @@ jobs:
           git submodule status
 
           echo "===== TOOLCHAIN DIRECTORY ====="
+          test -d toolchain/bin
           ls -lah toolchain/bin/
 
       # 6. Verify ARM64 compiler
       - name: Verify ARM64 compiler
         working-directory: kernel
         run: |
-          set -e
+          set -euo pipefail
 
           COMPILER="toolchain/bin/aarch64-linux-android-gcc"
 
           if [ ! -x "$COMPILER" ]; then
-            echo "ERROR: ARM64 GCC compiler is missing."
+            echo "ERROR: ARM64 GCC compiler is missing or not executable."
             exit 1
           fi
 
@@ -101,7 +103,7 @@ jobs:
       - name: Inspect kernel localversion sources
         working-directory: kernel
         run: |
-          set -e
+          set -euo pipefail
 
           echo "===== LOCALVERSION FILES ====="
 
@@ -130,7 +132,7 @@ jobs:
       # 8. Load actual running kernel configuration
       - name: Load actual running kernel config
         run: |
-          set -e
+          set -euo pipefail
 
           if [ ! -s a11-running.config ]; then
             echo "ERROR: a11-running.config is missing or empty."
@@ -138,17 +140,16 @@ jobs:
           fi
 
           mkdir -p kernel/out
-
           cp a11-running.config kernel/out/.config
 
           echo "===== CONFIG FILE ====="
           ls -lh kernel/out/.config
 
-      # 9. Normalize and validate kernel configuration
+      # 9. Normalize and validate configuration
       - name: Validate kernel configuration
         working-directory: kernel
         run: |
-          set -e
+          set -euo pipefail
 
           CROSS_COMPILE="$GITHUB_WORKSPACE/kernel/toolchain/bin/aarch64-linux-android-"
 
@@ -160,10 +161,14 @@ jobs:
             olddefconfig
 
           echo
-          echo "===== REQUIRED CONFIGURATION ====="
+          echo "===== IMPORTANT CONFIGURATION ====="
 
           grep -E \
             '^(CONFIG_MODULES|CONFIG_MODVERSIONS|CONFIG_CFG80211|CONFIG_MAC80211|CONFIG_WLAN|CONFIG_USB|CONFIG_MODULE_SIG|CONFIG_MODULE_SIG_FORCE|CONFIG_MODULE_SIG_ALL|CONFIG_MODULE_SIG_HASH|CONFIG_LOCALVERSION|CONFIG_LOCALVERSION_AUTO)=' \
+            out/.config || true
+
+          grep -E \
+            '^# CONFIG_(MAC80211|LOCALVERSION_AUTO) is not set$' \
             out/.config || true
 
           echo
@@ -177,7 +182,7 @@ jobs:
             CONFIG_USB
           do
             if ! grep -qx "${setting}=y" out/.config; then
-              echo "ERROR: ${setting} is not enabled."
+              echo "ERROR: ${setting} is not enabled after olddefconfig."
               exit 1
             fi
           done
@@ -188,7 +193,7 @@ jobs:
       - name: Prepare kernel metadata
         working-directory: kernel
         run: |
-          set -e
+          set -euo pipefail
 
           CROSS_COMPILE="$GITHUB_WORKSPACE/kernel/toolchain/bin/aarch64-linux-android-"
 
@@ -199,19 +204,43 @@ jobs:
             CROSS_COMPILE="$CROSS_COMPILE" \
             prepare
 
+          echo
+          echo "===== VERIFY PREPARED FILES ====="
+
+          test -s out/include/config/auto.conf
+          test -s out/include/generated/autoconf.h
+
+          ls -lh \
+            out/include/config/auto.conf \
+            out/include/generated/autoconf.h
+
           echo "Kernel preparation completed."
 
-      # 11. Diagnose kernel release suffix
+      # 11. Diagnose kernel release correctly
       - name: Diagnose kernel release suffix
         working-directory: kernel
+        shell: bash
         run: |
-          set -e
+          set -euo pipefail
 
           CROSS_COMPILE="$GITHUB_WORKSPACE/kernel/toolchain/bin/aarch64-linux-android-"
 
+          echo "===== VERIFY PREPARED METADATA ====="
+
+          if [ ! -s out/include/config/auto.conf ]; then
+            echo "ERROR: out/include/config/auto.conf is missing."
+            exit 1
+          fi
+
+          echo "Prepared metadata exists."
+
+          echo
           echo "===== CONFIG LOCALVERSION ====="
 
           grep -E '^CONFIG_LOCALVERSION(_AUTO)?=' \
+            out/.config || true
+
+          grep -E '^# CONFIG_LOCALVERSION_AUTO is not set$' \
             out/.config || true
 
           echo
@@ -220,46 +249,68 @@ jobs:
           git describe --tags --always --dirty
 
           echo
-          echo "===== SETLOCALVERSION DEFAULT ====="
-
-          scripts/setlocalversion .
-
-          echo
-          echo "===== SETLOCALVERSION WITH KERNELSU ====="
-
-          LOCALVERSION=-KernelSU scripts/setlocalversion .
-
-          echo
           echo "===== KERNEL RELEASE DEFAULT ====="
 
-          make O=out \
-            ARCH=arm64 \
-            CROSS_COMPILE="$CROSS_COMPILE" \
-            kernelrelease
+          RELEASE_DEFAULT="$(
+            make -s O=out \
+              ARCH=arm64 \
+              CROSS_COMPILE="$CROSS_COMPILE" \
+              kernelrelease
+          )"
+
+          echo "$RELEASE_DEFAULT"
 
           echo
-          echo "===== KERNEL RELEASE WITH KERNELSU ====="
+          echo "===== KERNEL RELEASE WITH KERNELSU SUFFIX ====="
 
-          make O=out \
-            ARCH=arm64 \
-            CROSS_COMPILE="$CROSS_COMPILE" \
-            LOCALVERSION=-KernelSU \
-            kernelrelease
+          RELEASE_KERNELSU="$(
+            make -s O=out \
+              ARCH=arm64 \
+              CROSS_COMPILE="$CROSS_COMPILE" \
+              LOCALVERSION=-KernelSU \
+              kernelrelease
+          )"
 
-      # 12. Report results
+          echo "$RELEASE_KERNELSU"
+
+          echo
+          echo "===== RELEASE SUMMARY ====="
+
+          echo "Default release: $RELEASE_DEFAULT"
+          echo "KernelSU release: $RELEASE_KERNELSU"
+          echo "Running phone release: 4.9.186-KernelSU+"
+
+          echo
+          echo "===== GENERATED KERNEL RELEASE FILE ====="
+
+          if [ -s out/include/config/kernel.release ]; then
+            cat out/include/config/kernel.release
+          else
+            echo "WARNING: kernel.release file not found after kernelrelease."
+          fi
+
+          echo
+          echo "Release diagnostics completed."
+
+      # 12. Final report
       - name: Report preparation result
         run: |
-          echo "=================================="
-          echo "A11 KERNEL PREPARATION COMPLETED"
-          echo "=================================="
+          set -euo pipefail
+
+          echo "======================================"
+          echo "A11 KERNEL PREPARATION VALIDATION OK"
+          echo "======================================"
 
           echo "Kernel source commit verified."
-          echo "Compiler initialized and verified."
+          echo "Compiler submodules initialized."
+          echo "ARM64 compiler verified."
           echo "Running kernel config loaded."
+          echo "Required config settings validated."
           echo "Kernel metadata prepared."
-          echo "Localversion diagnostics completed."
+          echo "Kernel release diagnostics completed."
 
           echo
-          echo "No kernel image was installed."
-          echo "No driver module was installed."
+          echo "IMPORTANT:"
+          echo "This workflow does not build a driver module."
+          echo "This workflow does not install a kernel image."
           echo "No boot partition was modified."
