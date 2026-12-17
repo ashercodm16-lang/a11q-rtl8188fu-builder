@@ -23,7 +23,7 @@ jobs:
       KCFLAGS: -mno-android
       HOSTCFLAGS: -fcommon
       EXPECTED_KERNEL_RELEASE: 4.9.186-KernelSU+
-      EXPECTED_RUNNING_VERMAGIC: "4.9.186-KernelSU+ SMP preempt mod_unload modversions aarch64"
+      EXPECTED_RUNNING_VERMAGIC: "4.9.186-KernelSU+ SMP preempt mod_unload aarch64"
 
     steps:
       # 1. Checkout builder repository
@@ -139,14 +139,26 @@ jobs:
           CROSS="$(pwd)/toolchain/bin/aarch64-linux-android-"
 
           make --no-print-directory \
-            O=out \
-            ARCH=arm64 \
-            CROSS_COMPILE="$CROSS" \
-            LOCALVERSION=-KernelSU+ \
-            KCFLAGS=-mno-android \
-            HOSTCFLAGS=-fcommon \
-            olddefconfig
+          O=out \
+          ARCH=arm64 \
+          CROSS_COMPILE="$CROSS" \
+          LOCALVERSION=-KernelSU+ \
+          KCFLAGS=-mno-android \
+          HOSTCFLAGS=-fcommon \
+          olddefconfig 
 
+          # Match the vermagic requested by the running kernel.
+          ./scripts/config --file out/.config --disable MODVERSIONS
+
+          make --no-print-directory \
+          O=out \
+          ARCH=arm64 \
+          CROSS_COMPILE="$CROSS" \
+          LOCALVERSION=-KernelSU+ \
+          KCFLAGS=-mno-android \
+          HOSTCFLAGS=-fcommon \
+          olddefconfig
+  
           echo "===== GENERATED CONFIGURATION ====="
 
           grep -E \
@@ -159,7 +171,6 @@ jobs:
           REQUIRED_CONFIG=(
             "CONFIG_MODULES=y"
             "CONFIG_MODULE_UNLOAD=y"
-            "CONFIG_MODVERSIONS=y"
             "CONFIG_SMP=y"
             "CONFIG_PREEMPT=y"
             "CONFIG_CFG80211=y"
@@ -174,6 +185,13 @@ jobs:
             fi
             echo "PASS: $item"
           done
+
+          if ! grep -Fqx '# CONFIG_MODVERSIONS is not set' out/.config; then
+              echo "ERROR: CONFIG_MODVERSIONS is still enabled."
+              exit 1
+            fi
+
+          echo "PASS: CONFIG_MODVERSIONS is disabled."
 
           echo "===== INPUT VS GENERATED CONFIG ====="
 
@@ -303,6 +321,8 @@ jobs:
           cd kernel
 
           echo "===== GENERATED CONFIG ====="
+
+          grep -F '# CONFIG_MODVERSIONS is not set' out/.config || true
 
           grep -E \
             '^(CONFIG_MODULES|CONFIG_MODVERSIONS|CONFIG_MODULE_SIG|CONFIG_MODULE_SIG_FORCE|CONFIG_CFG80211|CONFIG_USB|CONFIG_WLAN)=' \
