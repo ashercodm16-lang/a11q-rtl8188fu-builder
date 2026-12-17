@@ -23,7 +23,7 @@ jobs:
       KCFLAGS: -mno-android
       HOSTCFLAGS: -fcommon
       EXPECTED_KERNEL_RELEASE: 4.9.186-KernelSU+
-      EXPECTED_RUNNING_VERMAGIC: "4.9.186-KernelSU+ SMP preempt mod_unload aarch64"
+      EXPECTED_RUNNING_VERMAGIC: "4.9.186-KernelSU+ SMP preempt mod_unload modversions aarch64"
 
     steps:
       # 1. Checkout builder repository
@@ -153,9 +153,27 @@ jobs:
             '^(CONFIG_MODULES|CONFIG_MODVERSIONS|CONFIG_CFG80211|CONFIG_USB|CONFIG_MODULE_SIG|CONFIG_MODULE_SIG_FORCE|CONFIG_MODULE_SIG_ALL|CONFIG_WLAN)=' \
             out/.config || true
 
-          grep -q '^CONFIG_MODULES=y' out/.config
-          grep -q '^CONFIG_CFG80211=y' out/.config
-          grep -q '^CONFIG_USB=y' out/.config
+          # These options are present in the diagnostic kernel config and
+          # affect the module ABI / driver integration. Fail closed if
+          # olddefconfig changes any of them.
+          REQUIRED_CONFIG=(
+            "CONFIG_MODULES=y"
+            "CONFIG_MODULE_UNLOAD=y"
+            "CONFIG_MODVERSIONS=y"
+            "CONFIG_SMP=y"
+            "CONFIG_PREEMPT=y"
+            "CONFIG_CFG80211=y"
+            "CONFIG_WLAN=y"
+            "CONFIG_USB=y"
+          )
+
+          for item in "${REQUIRED_CONFIG[@]}"; do
+            if ! grep -Fqx "$item" out/.config; then
+              echo "ERROR: generated kernel config is missing required setting: $item"
+              exit 1
+            fi
+            echo "PASS: $item"
+          done
 
           echo "===== INPUT VS GENERATED CONFIG ====="
 
@@ -500,8 +518,8 @@ jobs:
           cp kernel/include/linux/vermagic.h \
             release/diagnostics/
 
-          cp kernel/arch/arm64/boot/Image \
-            release/diagnostics/
+          # The package is a Wi-Fi driver/firmware package, not a boot image.
+          # Keep kernel Image out of the user-installable archive.
 
           cp kernel-release.txt \
             release/diagnostics/
