@@ -22,9 +22,10 @@ jobs:
       LOCALVERSION: -KernelSU+
       KCFLAGS: -mno-android
       HOSTCFLAGS: -fcommon
+      EXPECTED_KERNEL_RELEASE: 4.9.186-KernelSU+
+      EXPECTED_RUNNING_VERMAGIC: "4.9.186-KernelSU+ SMP preempt mod_unload aarch64"
 
     steps:
-
       # 1. Checkout builder repository
       - name: Checkout builder repository
         uses: actions/checkout@v4
@@ -56,29 +57,31 @@ jobs:
             zip \
             dwarves
 
-      # 3. Verify runtime kernel configuration
+      # 3. Verify device configuration supplied by the user
       - name: Verify A11 running kernel config
         run: |
           set -euo pipefail
 
           CONFIG="$GITHUB_WORKSPACE/a11-running.config"
 
-          test -s "$CONFIG"
+          if [ ! -s "$CONFIG" ]; then
+            echo "ERROR: a11-running.config is missing or empty."
+            exit 1
+          fi
 
           echo "===== DEVICE CONFIGURATION ====="
 
           grep -E \
-            '^(CONFIG_MODULES|CONFIG_MODVERSIONS|CONFIG_CFG80211|CONFIG_USB|CONFIG_MODULE_SIG|CONFIG_MODULE_SIG_FORCE|CONFIG_MODULE_SIG_ALL)=' \
+            '^(CONFIG_MODULES|CONFIG_MODVERSIONS|CONFIG_CFG80211|CONFIG_USB|CONFIG_MODULE_SIG|CONFIG_MODULE_SIG_FORCE|CONFIG_MODULE_SIG_ALL|CONFIG_WLAN)=' \
             "$CONFIG" || true
 
           grep -q '^CONFIG_MODULES=y' "$CONFIG"
-          grep -q '^CONFIG_MODVERSIONS=y' "$CONFIG"
           grep -q '^CONFIG_CFG80211=y' "$CONFIG"
           grep -q '^CONFIG_USB=y' "$CONFIG"
 
-          echo "Runtime configuration verified."
+          echo "Input runtime configuration file verified."
 
-      # 4. Clone exact kernel source
+      # 4. Clone the exact kernel source
       - name: Clone exact Samsung kernel source
         run: |
           set -euo pipefail
@@ -89,7 +92,7 @@ jobs:
 
           git checkout --detach "$KERNEL_COMMIT"
 
-          ACTUAL_COMMIT=$(git rev-parse HEAD)
+          ACTUAL_COMMIT="$(git rev-parse HEAD)"
 
           echo "Expected kernel commit: $KERNEL_COMMIT"
           echo "Actual kernel commit:   $ACTUAL_COMMIT"
@@ -98,7 +101,7 @@ jobs:
 
           echo "Kernel source verified."
 
-      # 5. Initialize ARM64 compiler
+      # 5. Initialize the ARM64 toolchain and submodules
       - name: Initialize ARM64 toolchain
         run: |
           set -euo pipefail
@@ -110,13 +113,19 @@ jobs:
 
           CROSS="$(pwd)/toolchain/bin/aarch64-linux-android-"
 
-          test -x "${CROSS}gcc"
+          if [ ! -x "${CROSS}gcc" ]; then
+            echo "ERROR: ARM64 GCC compiler not found."
+            find toolchain -type f -name '*gcc' | head -30
+            exit 1
+          fi
 
           echo "===== CROSS COMPILER ====="
-
           "${CROSS}gcc" --version
 
-      # 6. Prepare matching kernel configuration
+          echo "===== TOOLCHAIN COMMIT ====="
+          git submodule status --recursive
+
+      # 6. Configure the kernel using the supplied runtime config
       - name: Prepare matching kernel configuration
         run: |
           set -euo pipefail
@@ -138,20 +147,24 @@ jobs:
             HOSTCFLAGS=-fcommon \
             olddefconfig
 
-          echo "===== CONFIG VALIDATION ====="
+          echo "===== GENERATED CONFIGURATION ====="
 
           grep -E \
-            '^(CONFIG_MODULES|CONFIG_MODVERSIONS|CONFIG_CFG80211|CONFIG_USB|CONFIG_MODULE_SIG|CONFIG_MODULE_SIG_FORCE|CONFIG_MODULE_SIG_ALL)=' \
+            '^(CONFIG_MODULES|CONFIG_MODVERSIONS|CONFIG_CFG80211|CONFIG_USB|CONFIG_MODULE_SIG|CONFIG_MODULE_SIG_FORCE|CONFIG_MODULE_SIG_ALL|CONFIG_WLAN)=' \
             out/.config || true
 
           grep -q '^CONFIG_MODULES=y' out/.config
-          grep -q '^CONFIG_MODVERSIONS=y' out/.config
           grep -q '^CONFIG_CFG80211=y' out/.config
           grep -q '^CONFIG_USB=y' out/.config
 
-          echo "Kernel configuration validated."
+          echo "===== INPUT VS GENERATED CONFIG ====="
 
-      # 7. Prepare kernel and host scripts
+          diff -u ../a11-running.config out/.config \
+            > ../config-diff.txt || true
+
+          echo "Configuration comparison saved to config-diff.txt."
+
+      # 7. Prepare kernel headers and host scripts
       - name: Prepare kernel build system
         run: |
           set -euo pipefail
@@ -184,7 +197,7 @@ jobs:
 
           echo "Kernel preparation successful."
 
-      # 8. Verify exact kernel release
+      # 8. Verify the kernel release
       - name: Verify kernel release
         run: |
           set -euo pipefail
@@ -193,26 +206,23 @@ jobs:
 
           CROSS="$(pwd)/toolchain/bin/aarch64-linux-android-"
 
-          echo "===== VERIFYING KERNEL RELEASE ====="
-
-          RELEASE=$(
+          RELEASE="$(
             make -s --no-print-directory \
               O=out \
               ARCH=arm64 \
               CROSS_COMPILE="$CROSS" \
               LOCALVERSION=-KernelSU+ \
+              KCFLAGS=-mno-android \
               HOSTCFLAGS=-fcommon \
               kernelrelease
-          )
+          )"
 
           RELEASE="$(printf '%s' "$RELEASE" | tr -d '\r\n')"
 
-          EXPECTED="4.9.186-KernelSU+"
-
-          echo "Expected: $EXPECTED"
+          echo "Expected: $EXPECTED_KERNEL_RELEASE"
           echo "Actual:   $RELEASE"
 
-          if [ "$RELEASE" != "$EXPECTED" ]; then
+          if [ "$RELEASE" != "$EXPECTED_KERNEL_RELEASE" ]; then
             echo "ERROR: Kernel release mismatch."
             exit 1
           fi
@@ -221,7 +231,7 @@ jobs:
 
           echo "Kernel release verified."
 
-      # 9. Full matching kernel build
+      # 9. Build the complete kernel and Module.symvers
       - name: Build matching kernel and Module.symvers
         run: |
           set -euo pipefail
@@ -231,7 +241,11 @@ jobs:
           CROSS="$(pwd)/toolchain/bin/aarch64-linux-android-"
           DTC="$(pwd)/tools/dtc"
 
-          test -x "$DTC"
+          if [ ! -x "$DTC" ]; then
+            echo "ERROR: Expected DTC executable not found: $DTC"
+            find tools -type f -name dtc -ls 2>/dev/null || true
+            exit 1
+          fi
 
           echo "===== FULL KERNEL BUILD ====="
 
@@ -248,33 +262,64 @@ jobs:
 
           echo "===== VERIFY KERNEL OUTPUTS ====="
 
+          test -s out/.config
           test -s out/Module.symvers
           test -s out/vmlinux
           test -s out/arch/arm64/boot/Image
+          test -s out/include/config/kernel.release
 
           ls -lh \
+            out/.config \
             out/Module.symvers \
             out/vmlinux \
-            out/arch/arm64/boot/Image
+            out/arch/arm64/boot/Image \
+            out/include/config/kernel.release
 
           echo "Full kernel build successful."
 
-      # 10. Validate Module.symvers
-      - name: Validate Module.symvers
+      # 10. Diagnose the generated vermagic configuration
+      - name: Inspect generated kernel vermagic
         run: |
           set -euo pipefail
 
-          SYMVERS="$GITHUB_WORKSPACE/kernel/out/Module.symvers"
+          cd kernel
 
-          test -s "$SYMVERS"
+          echo "===== GENERATED CONFIG ====="
 
+          grep -E \
+            '^(CONFIG_MODULES|CONFIG_MODVERSIONS|CONFIG_MODULE_SIG|CONFIG_MODULE_SIG_FORCE|CONFIG_CFG80211|CONFIG_USB|CONFIG_WLAN)=' \
+            out/.config || true
+
+          echo
+          echo "===== KERNEL VERMAGIC SOURCE ====="
+
+          grep -n -A12 -B5 \
+            'MODULE_VERMAGIC' \
+            include/linux/vermagic.h || true
+
+          echo
+          echo "===== GENERATED AUTOCONF ====="
+
+          if [ -f out/include/generated/autoconf.h ]; then
+            grep -E 'CONFIG_MODULES|CONFIG_MODVERSIONS' \
+              out/include/generated/autoconf.h || true
+          else
+            echo "WARNING: generated autoconf.h not found."
+          fi
+
+          echo
+          echo "===== GENERATED RELEASE ====="
+
+          cat out/include/config/kernel.release
+
+          echo
           echo "===== MODULE SYMBOL VERSION DATA ====="
 
-          wc -l "$SYMVERS"
-          ls -lh "$SYMVERS"
+          wc -l out/Module.symvers
+          ls -lh out/Module.symvers
 
-      # 11. Clone exact RTL8188FU source
-      - name: Clone RTL8188FU driver
+      # 11. Clone the exact RTL8188FU driver source
+      - name: Clone exact RTL8188FU source
         run: |
           set -euo pipefail
 
@@ -284,7 +329,7 @@ jobs:
 
           git checkout --detach "$DRIVER_COMMIT"
 
-          ACTUAL_COMMIT=$(git rev-parse HEAD)
+          ACTUAL_COMMIT="$(git rev-parse HEAD)"
 
           echo "Expected driver commit: $DRIVER_COMMIT"
           echo "Actual driver commit:   $ACTUAL_COMMIT"
@@ -293,8 +338,8 @@ jobs:
 
           echo "Driver source verified."
 
-      # 12. Verify driver source and firmware
-      - name: Verify RTL8188FU configuration
+      # 12. Verify driver configuration and firmware
+      - name: Verify RTL8188FU source
         run: |
           set -euo pipefail
 
@@ -309,18 +354,18 @@ jobs:
           grep -q '^CONFIG_RTL8188F = y' Makefile
           grep -q '^CONFIG_USB_HCI = y' Makefile
           grep -q '^CONFIG_WIFI_MONITOR = y' Makefile
-
-          grep -q 'obj-\$(CONFIG_RTL8188FU)' Makefile
+          grep -q 'obj-$(CONFIG_RTL8188FU)' Makefile
 
           echo "===== FIRMWARE ====="
 
           test -s firmware/rtl8188fufw.bin
 
           ls -lh firmware/rtl8188fufw.bin
+          sha256sum firmware/rtl8188fufw.bin
 
           echo "Driver source verified."
 
-      # 13. Compile external RTL8188FU module
+      # 13. Compile the external RTL8188FU module
       - name: Compile RTL8188FU kernel module
         run: |
           set -euo pipefail
@@ -374,8 +419,8 @@ jobs:
 
           echo "RTL8188FU module compiled."
 
-      # 14. Verify module architecture, vermagic and USB ID
-      - name: Verify compiled module
+      # 14. Verify architecture, aliases and vermagic
+      - name: Verify compiled module compatibility
         run: |
           set -euo pipefail
 
@@ -388,26 +433,41 @@ jobs:
           echo "===== ELF ARCHITECTURE ====="
 
           readelf -h "$MODULE" | grep -E 'Class:|Machine:'
-
           readelf -h "$MODULE" | grep -q 'AArch64'
 
+          echo
           echo "===== MODULE VERMAGIC ====="
 
-          modinfo -F vermagic "$MODULE" | tee ../module-vermagic.txt
+          VERMAGIC="$(modinfo -F vermagic "$MODULE")"
 
-          grep -Fq '4.9.186-KernelSU+' ../module-vermagic.txt
+          printf '%s\n' "$VERMAGIC" | tee ../module-vermagic.txt
 
+          echo
+          echo "===== EXPECTED RUNNING KERNEL VERMAGIC ====="
+
+          echo "$EXPECTED_RUNNING_VERMAGIC"
+
+          if [ "$VERMAGIC" != "$EXPECTED_RUNNING_VERMAGIC" ]; then
+            echo
+            echo "ERROR: MODULE VERMAGIC DOES NOT MATCH THE RUNNING KERNEL."
+            echo "The module will NOT be packaged as a loadable release."
+            echo "Inspect the diagnostics artifact before changing kernel configuration."
+            exit 1
+          fi
+
+          echo
           echo "===== USB DEVICE ALIASES ====="
 
           modinfo -F alias "$MODULE" | tee ../module-aliases.txt
 
           grep -qi 'v0BDApF179' ../module-aliases.txt
 
+          echo
           echo "===== MODULE SIGNATURE ====="
 
           modinfo -F signer "$MODULE" || true
 
-          echo "Module verification successful."
+          echo "Module compatibility checks passed."
 
       # 15. Prepare release package
       - name: Prepare release package
@@ -431,6 +491,18 @@ jobs:
           cp kernel/out/include/config/kernel.release \
             release/diagnostics/
 
+          cp kernel/out/include/generated/autoconf.h \
+            release/diagnostics/ 2>/dev/null || true
+
+          cp kernel/out/include/generated/utsrelease.h \
+            release/diagnostics/ 2>/dev/null || true
+
+          cp kernel/include/linux/vermagic.h \
+            release/diagnostics/
+
+          cp kernel/arch/arm64/boot/Image \
+            release/diagnostics/
+
           cp kernel-release.txt \
             release/diagnostics/
 
@@ -439,6 +511,9 @@ jobs:
 
           cp module-aliases.txt \
             release/diagnostics/
+
+          cp config-diff.txt \
+            release/diagnostics/ 2>/dev/null || true
 
           git -C kernel rev-parse HEAD \
             > release/diagnostics/kernel-commit.txt
@@ -456,8 +531,32 @@ jobs:
 
           echo "Release package created."
 
-      # 16. Upload build artifacts
-      - name: Upload RTL8188FU build artifacts
+      # 16. Upload diagnostics even when a later step fails
+      - name: Upload kernel and driver diagnostics
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: a11q-rtl8188fu-diagnostics
+          path: |
+            kernel/out/.config
+            kernel/out/Module.symvers
+            kernel/out/include/config/kernel.release
+            kernel/out/include/generated/autoconf.h
+            kernel/out/include/generated/utsrelease.h
+            kernel/out/arch/arm64/boot/Image
+            kernel/include/linux/vermagic.h
+            driver/rtl8188fu.ko
+            module-vermagic.txt
+            module-aliases.txt
+            kernel-release.txt
+            config-diff.txt
+          if-no-files-found: warn
+          compression-level: 6
+          retention-days: 30
+
+      # 17. Upload the usable driver package only after all checks pass
+      - name: Upload RTL8188FU release artifact
+        if: success()
         uses: actions/upload-artifact@v4
         with:
           name: a11q-rtl8188fu-build
