@@ -1,0 +1,361 @@
+
+name: A11 Full Kernel Build
+
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - "a11-running.config"
+      - ".github/workflows/kernel-build.yml"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: a11-kernel-build-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  kernel-build:
+    name: Build Matching A11 Kernel
+    runs-on: ubuntu-24.04
+    timeout-minutes: 180
+
+    steps:
+      # 1. Checkout builder repository
+      - name: Checkout builder repository
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      # 2. Install dependencies
+      - name: Install build dependencies
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+
+          sudo apt-get update
+
+          sudo apt-get install -y \
+            git make gcc g++ bc bison flex \
+            libssl-dev libelf-dev libncurses-dev \
+            python3 python-is-python3 \
+            file perl rsync cpio \
+            device-tree-compiler \
+            openssl zlib1g-dev \
+            liblz4-tool lz4 \
+            unzip xz-utils zstd \
+            pahole
+
+          echo "Host dependencies installed."
+
+      # 3. Clone exact kernel source
+      - name: Clone exact kernel source
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+
+          git clone \
+            --branch v1.0-stable-ksu-next \
+            --single-branch \
+            https://github.com/ifoodplayer/android_kernel_samsung_sdm450.git \
+            kernel
+
+      # 4. Verify source commit
+      - name: Verify kernel source
+        working-directory: kernel
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+
+          EXPECTED="182f7eef5a8a89c09ea773c79a6b8a6ffe4e4d99"
+          ACTUAL="$(git rev-parse HEAD)"
+
+          echo "Expected: $EXPECTED"
+          echo "Actual:   $ACTUAL"
+
+          test "$ACTUAL" = "$EXPECTED"
+
+          echo "Exact source commit verified."
+
+      # 5. Initialize compiler submodules
+      - name: Initialize toolchain submodules
+        working-directory: kernel
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+
+          git submodule sync --recursive
+          git submodule update --init --recursive
+
+          echo "===== SUBMODULE STATUS ====="
+          git submodule status --recursive
+
+          test -x toolchain/bin/aarch64-linux-android-gcc
+
+          echo "ARM64 compiler is available."
+
+      # 6. Verify compiler and build tools
+      - name: Verify build tools
+        working-directory: kernel
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+
+          CROSS="$(pwd)/toolchain/bin/aarch64-linux-android-"
+
+          echo "===== GCC VERSION ====="
+          "${CROSS}gcc" --version
+
+          echo
+          echo "===== GCC TARGET ====="
+          "${CROSS}gcc" -dumpmachine
+
+          echo
+          echo "===== EXTERNAL DTC ====="
+
+          if [[ ! -x tools/dtc ]]; then
+            echo "::error::Expected executable tools/dtc is missing."
+            exit 1
+          fi
+
+          file tools/dtc
+
+          echo "Build tools verified."
+
+      # 7. Load actual phone configuration
+      - name: Load running kernel configuration
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+
+          if [[ ! -s a11-running.config ]]; then
+            echo "::error::a11-running.config is missing."
+            exit 1
+          fi
+
+          mkdir -p kernel/out
+          cp a11-running.config kernel/out/.config
+
+          cmp -s a11-running.config kernel/out/.config
+
+          echo "Running kernel configuration copied."
+
+      # 8. Normalize configuration
+      - name: Normalize kernel configuration
+        working-directory: kernel
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+
+          CROSS="$(pwd)/toolchain/bin/aarch64-linux-android-"
+
+          make O=out \
+            ARCH=arm64 \
+            CROSS_COMPILE="$CROSS" \
+            olddefconfig
+
+          echo "===== CONFIG VALIDATION ====="
+
+          REQUIRED=(
+            "CONFIG_MODULES=y"
+            "CONFIG_MODVERSIONS=y"
+            "CONFIG_CFG80211=y"
+            "CONFIG_WLAN=y"
+            "CONFIG_USB=y"
+            "CONFIG_MODULE_SIG=y"
+            "CONFIG_MODULE_SIG_FORCE=y"
+            "CONFIG_MODULE_SIG_ALL=y"
+            'CONFIG_MODULE_SIG_HASH="sha512"'
+          )
+
+          for item in "${REQUIRED[@]}"; do
+            if ! grep -Fqx "$item" out/.config; then
+              echo "::error::Missing required setting: $item"
+              exit 1
+            fi
+            echo "PASS: $item"
+          done
+
+          echo
+          echo "===== CONFIG SUMMARY ====="
+
+          grep -E \
+            '^(CONFIG_MODULES|CONFIG_MODVERSIONS|CONFIG_CFG80211|CONFIG_WLAN|CONFIG_USB|CONFIG_MODULE_SIG|CONFIG_MODULE_SIG_FORCE|CONFIG_MODULE_SIG_ALL|CONFIG_MODULE_SIG_HASH|CONFIG_LOCALVERSION)=' \
+            out/.config || true
+
+      # 9. Prepare kernel
+      - name: Prepare kernel metadata
+        working-directory: kernel
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+
+          CROSS="$(pwd)/toolchain/bin/aarch64-linux-android-"
+
+          make O=out \
+            ARCH=arm64 \
+            CROSS_COMPILE="$CROSS" \
+            prepare
+
+          test -s out/include/config/auto.conf
+          test -s out/include/generated/autoconf.h
+
+          echo "Kernel metadata prepared."
+
+      # 10. Verify exact release string
+      - name: Verify target kernel release
+        working-directory: kernel
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+
+          CROSS="$(pwd)/toolchain/bin/aarch64-linux-android-"
+          EXPECTED="4.9.186-KernelSU+"
+
+          ACTUAL="$(
+            make -s O=out \
+              ARCH=arm64 \
+              CROSS_COMPILE="$CROSS" \
+              LOCALVERSION=-KernelSU+ \
+              kernelrelease
+          )"
+
+          echo "Expected: $EXPECTED"
+          echo "Actual:   $ACTUAL"
+
+          if [[ "$ACTUAL" != "$EXPECTED" ]]; then
+            echo "::error::Kernel release mismatch."
+            exit 1
+          fi
+
+          echo "Target release verified."
+
+      # 11. Full kernel build
+      - name: Compile full kernel
+        working-directory: kernel
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+
+          CROSS="$(pwd)/toolchain/bin/aarch64-linux-android-"
+          DTC="$(pwd)/tools/dtc"
+
+          JOBS=2
+
+          echo "===== BUILD CONFIGURATION ====="
+          echo "Architecture: arm64"
+          echo "Compiler: $CROSS"
+          echo "Jobs: $JOBS"
+          echo "Localversion: -KernelSU+"
+
+          echo
+          echo "===== START FULL KERNEL BUILD ====="
+
+          make -j"$JOBS" \
+            -C "$(pwd)" \
+            O="$(pwd)/out" \
+            ARCH=arm64 \
+            CROSS_COMPILE="$CROSS" \
+            LOCALVERSION=-KernelSU+ \
+            KCFLAGS=-mno-android \
+            DTC_EXT="$DTC" \
+            CONFIG_BUILD_ARM64_DT_OVERLAY=y
+
+          echo
+          echo "Full kernel build command completed."
+
+      # 12. Verify build outputs
+      - name: Verify kernel build outputs
+        working-directory: kernel
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+
+          echo "===== VERIFY MODULE SYMVERS ====="
+
+          if [[ ! -s out/Module.symvers ]]; then
+            echo "::error::Module.symvers is missing or empty."
+            exit 1
+          fi
+
+          ls -lh out/Module.symvers
+          wc -l out/Module.symvers
+
+          echo
+          echo "===== VERIFY KERNEL IMAGE ====="
+
+          if [[ ! -s out/arch/arm64/boot/Image ]]; then
+            echo "::error::Kernel Image is missing."
+            exit 1
+          fi
+
+          ls -lh out/arch/arm64/boot/Image
+
+          echo
+          echo "===== VERIFY VMLINUX ====="
+
+          if [[ ! -s out/vmlinux ]]; then
+            echo "::error::vmlinux is missing."
+            exit 1
+          fi
+
+          ls -lh out/vmlinux
+
+          echo
+          echo "===== VERIFY KERNEL RELEASE ====="
+
+          ACTUAL="$(cat out/include/config/kernel.release)"
+          EXPECTED="4.9.186-KernelSU+"
+
+          echo "Generated: $ACTUAL"
+          echo "Expected:  $EXPECTED"
+
+          test "$ACTUAL" = "$EXPECTED"
+
+          echo
+          echo "===== VERIFY CONFIGURATION ====="
+          test -s out/.config
+
+          echo "All required build outputs verified."
+
+      # 13. Upload diagnostic artifacts
+      - name: Upload kernel build artifacts
+        uses: actions/upload-artifact@v4
+        if: success()
+        with:
+          name: a11-kernel-build-diagnostics
+          path: |
+            kernel/out/Module.symvers
+            kernel/out/.config
+            kernel/out/include/config/kernel.release
+            kernel/out/arch/arm64/boot/Image
+          if-no-files-found: error
+          retention-days: 7
+
+      # 14. Final report
+      - name: Build result report
+        if: success()
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+
+          echo "======================================"
+          echo "A11 FULL KERNEL BUILD SUCCESS"
+          echo "======================================"
+
+          echo "Kernel source commit verified."
+          echo "Running kernel configuration used."
+          echo "ARM64 cross compiler verified."
+          echo "Target kernel release verified."
+          echo "Full kernel build completed."
+          echo "Module.symvers generated."
+          echo "Kernel Image generated."
+          echo "Build artifacts uploaded."
+
+          echo
+          echo "SAFETY:"
+          echo "No modules were installed on the phone."
+          echo "No insmod or modprobe was executed."
+          echo "No boot partition was modified."
+          echo "No kernel was flashed."
