@@ -1,0 +1,97 @@
+
+name: A11 Kernel Preparation Validation
+
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - "a11-running.config"
+      - ".github/workflows/kernel-prep.yml"
+
+jobs:
+  kernel-prep:
+    runs-on: ubuntu-24.04
+
+    steps:
+      - name: Checkout builder repository
+        uses: actions/checkout@v4
+
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            git make gcc g++ bc bison flex \
+            libssl-dev libelf-dev python3
+
+      - name: Clone exact A11 kernel source
+        run: |
+          git clone \
+            --branch v1.0-stable-ksu-next \
+            https://github.com/ifoodplayer/android_kernel_samsung_sdm450.git \
+            kernel
+
+      - name: Verify kernel source commit
+        working-directory: kernel
+        run: |
+          git rev-parse HEAD
+          test "$(git rev-parse HEAD)" = \
+          "182f7eef5a8a89c09ea773c79a6b8a6ffe4e4d99"
+
+      - name: Initialize compiler submodules
+        working-directory: kernel
+        run: |
+          git submodule sync --recursive
+          git submodule update --init --recursive
+          git submodule status
+          ls -lah toolchain/bin/
+
+      - name: Verify ARM64 compiler
+        working-directory: kernel
+        run: |
+          COMPILER=toolchain/bin/aarch64-linux-android-gcc
+
+          if [ ! -x "$COMPILER" ]; then
+            echo "ERROR: Expected ARM64 compiler is missing."
+            exit 1
+          fi
+
+          file "$COMPILER"
+          "$COMPILER" --version
+
+      - name: Load actual running kernel config
+        run: |
+          test -s a11-running.config
+          mkdir -p kernel/out
+          cp a11-running.config kernel/out/.config
+
+      - name: Validate kernel configuration
+        working-directory: kernel
+        run: |
+          make O=out ARCH=arm64 olddefconfig
+
+          echo "===== KERNEL RELEASE ====="
+          make O=out ARCH=arm64 kernelrelease
+
+          echo "===== REQUIRED CONFIGURATION ====="
+          grep -E \
+          '^(CONFIG_MODULES|CONFIG_MODVERSIONS|CONFIG_CFG80211|CONFIG_MAC80211|CONFIG_WLAN|CONFIG_USB|CONFIG_MODULE_SIG|CONFIG_MODULE_SIG_FORCE|CONFIG_MODULE_SIG_ALL|CONFIG_MODULE_SIG_HASH)=' \
+          out/.config || true
+
+          echo "===== REQUIRED CONFIG CHECK ====="
+          for setting in \
+            CONFIG_MODULES \
+            CONFIG_MODVERSIONS \
+            CONFIG_CFG80211 \
+            CONFIG_WLAN \
+            CONFIG_USB
+          do
+            grep -qx "${setting}=y" out/.config || {
+              echo "ERROR: ${setting} is not enabled."
+              exit 1
+            }
+          done
+
+      - name: Report preparation result
+        run: |
+          echo "Kernel source and compiler validation completed."
+          echo "No kernel image or driver was installed."
