@@ -1,0 +1,404 @@
+
+name: A11Q RTL8188FU Driver Build
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build-rtl8188fu:
+    name: Build RTL8188FU for SM-A115F
+    runs-on: ubuntu-24.04
+    timeout-minutes: 360
+
+    env:
+      KERNEL_REPO: https://github.com/ifoodplayer/android_kernel_samsung_sdm450.git
+      KERNEL_COMMIT: 182f7eef5a8a89c09ea773c79a6b8a6ffe4e4d99
+      DRIVER_REPO: https://github.com/i2som/RTL8188FU.git
+      DRIVER_COMMIT: b85406b334b7068a2c80a8cb112d4bccdcb2c929
+      ARCH: arm64
+      LOCALVERSION: -KernelSU+
+      KCFLAGS: -mno-android
+
+    steps:
+      # 1. Checkout builder repository
+      - name: Checkout builder repository
+        uses: actions/checkout@v4
+
+      # 2. Install build dependencies
+      - name: Install dependencies
+        run: |
+          sudo apt-get update
+
+          sudo apt-get install -y \
+            git \
+            build-essential \
+            bc \
+            bison \
+            flex \
+            libssl-dev \
+            libelf-dev \
+            libncurses-dev \
+            device-tree-compiler \
+            python3 \
+            python3-pip \
+            kmod \
+            binutils \
+            rsync \
+            cpio \
+            unzip \
+            zip \
+            dwarves
+
+      # 3. Verify running kernel configuration
+      - name: Verify A11 running kernel config
+        run: |
+          set -e
+
+          test -f a11-running.config
+
+          echo "===== DEVICE CONFIGURATION ====="
+
+          grep -E \
+            '^(CONFIG_MODULES|CONFIG_MODVERSIONS|CONFIG_CFG80211|CONFIG_USB|CONFIG_MODULE_SIG|CONFIG_MODULE_SIG_FORCE|CONFIG_MODULE_SIG_ALL)=' \
+            a11-running.config || true
+
+          grep -q '^CONFIG_MODULES=y' a11-running.config
+          grep -q '^CONFIG_MODVERSIONS=y' a11-running.config
+          grep -q '^CONFIG_CFG80211=y' a11-running.config
+          grep -q '^CONFIG_USB=y' a11-running.config
+
+      # 4. Clone exact kernel source
+      - name: Clone exact Samsung kernel source
+        run: |
+          set -e
+
+          git clone \
+            https://github.com/ifoodplayer/android_kernel_samsung_sdm450.git \
+            kernel
+
+          cd kernel
+
+          git checkout --detach "$KERNEL_COMMIT"
+
+          ACTUAL_COMMIT=$(git rev-parse HEAD)
+
+          echo "Kernel commit: $ACTUAL_COMMIT"
+
+          test "$ACTUAL_COMMIT" = "$KERNEL_COMMIT"
+
+          echo "Kernel source verified."
+
+      # 5. Initialize compiler submodules
+      - name: Initialize ARM64 toolchain
+        run: |
+          set -e
+
+          cd kernel
+
+          git submodule sync --recursive
+          git submodule update --init --recursive
+
+          test -x toolchain/bin/aarch64-linux-android-gcc
+
+          echo "===== CROSS COMPILER ====="
+
+          toolchain/bin/aarch64-linux-android-gcc --version
+
+      # 6. Prepare kernel configuration
+      - name: Prepare matching kernel configuration
+        run: |
+          set -e
+
+          mkdir -p kernel/out
+
+          cp a11-running.config kernel/out/.config
+
+          cd kernel
+
+          CROSS="$(pwd)/toolchain/bin/aarch64-linux-android-"
+
+          make \
+            O=out \
+            ARCH=arm64 \
+            CROSS_COMPILE="$CROSS" \
+            LOCALVERSION=-KernelSU+ \
+            KCFLAGS=-mno-android \
+            olddefconfig
+
+          echo "===== CONFIG VALIDATION ====="
+
+          grep -E \
+            '^(CONFIG_MODULES|CONFIG_MODVERSIONS|CONFIG_CFG80211|CONFIG_USB|CONFIG_MODULE_SIG|CONFIG_MODULE_SIG_FORCE|CONFIG_MODULE_SIG_ALL)=' \
+            out/.config || true
+
+          grep -q '^CONFIG_MODULES=y' out/.config
+          grep -q '^CONFIG_MODVERSIONS=y' out/.config
+          grep -q '^CONFIG_CFG80211=y' out/.config
+          grep -q '^CONFIG_USB=y' out/.config
+
+      # 7. Prepare kernel build system
+      - name: Prepare kernel build system
+        run: |
+          set -e
+
+          cd kernel
+
+          CROSS="$(pwd)/toolchain/bin/aarch64-linux-android-"
+
+          make \
+            O=out \
+            ARCH=arm64 \
+            CROSS_COMPILE="$CROSS" \
+            LOCALVERSION=-KernelSU+ \
+            KCFLAGS=-mno-android \
+            prepare
+
+          make \
+            O=out \
+            ARCH=arm64 \
+            CROSS_COMPILE="$CROSS" \
+            LOCALVERSION=-KernelSU+ \
+            KCFLAGS=-mno-android \
+            scripts
+
+      # 8. Verify exact kernel release
+      - name: Verify kernel release
+        run: |
+          set -e
+
+          cd kernel
+
+          CROSS="$(pwd)/toolchain/bin/aarch64-linux-android-"
+
+          RELEASE=$(make \
+            O=out \
+            ARCH=arm64 \
+            CROSS_COMPILE="$CROSS" \
+            LOCALVERSION=-KernelSU+ \
+            kernelrelease)
+
+          echo "Expected phone kernel: 4.9.186-KernelSU+"
+          echo "Built kernel release: $RELEASE"
+
+          test "$RELEASE" = "4.9.186-KernelSU+"
+
+          echo "$RELEASE" > ../kernel-release.txt
+
+      # 9. Full kernel build
+      - name: Build matching kernel and Module.symvers
+        run: |
+          set -e
+
+          cd kernel
+
+          CROSS="$(pwd)/toolchain/bin/aarch64-linux-android-"
+          DTC="$(pwd)/tools/dtc"
+
+          make -j2 \
+            -C "$(pwd)" \
+            O="$(pwd)/out" \
+            ARCH=arm64 \
+            CROSS_COMPILE="$CROSS" \
+            LOCALVERSION=-KernelSU+ \
+            KCFLAGS=-mno-android \
+            DTC_EXT="$DTC" \
+            CONFIG_BUILD_ARM64_DT_OVERLAY=y
+
+          echo "===== KERNEL BUILD OUTPUTS ====="
+
+          test -s out/Module.symvers
+          test -s out/vmlinux
+          test -s out/arch/arm64/boot/Image
+
+          ls -lh \
+            out/Module.symvers \
+            out/vmlinux \
+            out/arch/arm64/boot/Image
+
+          echo "Kernel build successful."
+
+      # 10. Verify Module.symvers
+      - name: Validate Module.symvers
+        run: |
+          set -e
+
+          SYMVERS=kernel/out/Module.symvers
+
+          test -s "$SYMVERS"
+
+          echo "===== MODULE SYMBOL VERSION DATA ====="
+
+          wc -l "$SYMVERS"
+          ls -lh "$SYMVERS"
+
+      # 11. Clone exact RTL8188FU driver
+      - name: Clone RTL8188FU driver
+        run: |
+          set -e
+
+          git clone \
+            https://github.com/i2som/RTL8188FU.git \
+            driver
+
+          cd driver
+
+          git checkout --detach "$DRIVER_COMMIT"
+
+          ACTUAL_COMMIT=$(git rev-parse HEAD)
+
+          echo "Driver commit: $ACTUAL_COMMIT"
+
+          test "$ACTUAL_COMMIT" = "$DRIVER_COMMIT"
+
+          echo "Driver source verified."
+
+      # 12. Verify driver configuration and firmware
+      - name: Verify RTL8188FU configuration
+        run: |
+          set -e
+
+          cd driver
+
+          echo "===== DRIVER FEATURES ====="
+
+          grep -nE \
+            'CONFIG_RTL8188F =|CONFIG_USB_HCI =|CONFIG_WIFI_MONITOR =' \
+            Makefile
+
+          grep -q 'CONFIG_RTL8188F = y' Makefile
+          grep -q 'CONFIG_USB_HCI = y' Makefile
+          grep -q 'CONFIG_WIFI_MONITOR = y' Makefile
+
+          echo "===== FIRMWARE ====="
+
+          test -s firmware/rtl8188fufw.bin
+
+          ls -lh firmware/rtl8188fufw.bin
+
+      # 13. Build external RTL8188FU module
+      - name: Compile RTL8188FU kernel module
+        run: |
+          set -e
+
+          KERNEL_SRC="$GITHUB_WORKSPACE/kernel"
+          KERNEL_OUT="$GITHUB_WORKSPACE/kernel/out"
+          DRIVER_SRC="$GITHUB_WORKSPACE/driver"
+
+          CROSS="$KERNEL_SRC/toolchain/bin/aarch64-linux-android-"
+
+          export ARCH=arm64
+          export CROSS_COMPILE="$CROSS"
+          export LOCALVERSION=-KernelSU+
+          export KCFLAGS=-mno-android
+          export KBUILD_OUTPUT="$KERNEL_OUT"
+
+          echo "===== BUILD ENVIRONMENT ====="
+
+          echo "Kernel source: $KERNEL_SRC"
+          echo "Kernel output: $KERNEL_OUT"
+          echo "Driver source: $DRIVER_SRC"
+          echo "Compiler: ${CROSS}gcc"
+
+          echo "===== COMPILING DRIVER ====="
+
+          cd "$DRIVER_SRC"
+
+          make \
+            ARCH=arm64 \
+            CROSS_COMPILE="$CROSS" \
+            KSRC="$KERNEL_SRC" \
+            modules
+
+          echo "===== DRIVER BUILD RESULT ====="
+
+          find . -name '*.ko' -type f -print
+
+          test -s rtl8188fu.ko
+
+      # 14. Verify module architecture and vermagic
+      - name: Verify compiled module
+        run: |
+          set -e
+
+          cd driver
+
+          MODULE=rtl8188fu.ko
+
+          test -s "$MODULE"
+
+          echo "===== ELF ARCHITECTURE ====="
+
+          readelf -h "$MODULE" | grep -E 'Class:|Machine:'
+
+          readelf -h "$MODULE" | grep -q 'AArch64'
+
+          echo "===== MODULE VERMAGIC ====="
+
+          modinfo -F vermagic "$MODULE" | tee ../module-vermagic.txt
+
+          grep -q '4.9.186-KernelSU+' ../module-vermagic.txt
+
+          echo "===== USB DEVICE ALIASES ====="
+
+          modinfo -F alias "$MODULE" | tee ../module-aliases.txt
+
+          grep -qi 'v0BDApF179' ../module-aliases.txt
+
+          echo "Module architecture and USB alias verified."
+
+      # 15. Collect firmware and diagnostic files
+      - name: Prepare release package
+        run: |
+          set -e
+
+          mkdir -p release/firmware
+          mkdir -p release/diagnostics
+
+          cp driver/rtl8188fu.ko release/
+          cp driver/firmware/rtl8188fufw.bin release/firmware/
+
+          cp kernel/out/Module.symvers \
+            release/diagnostics/
+
+          cp kernel/out/.config \
+            release/diagnostics/kernel.config
+
+          cp kernel/out/include/config/kernel.release \
+            release/diagnostics/
+
+          cp kernel-release.txt release/diagnostics/
+          cp module-vermagic.txt release/diagnostics/
+          cp module-aliases.txt release/diagnostics/
+
+          git -C kernel rev-parse HEAD \
+            > release/diagnostics/kernel-commit.txt
+
+          git -C driver rev-parse HEAD \
+            > release/diagnostics/driver-commit.txt
+
+          echo "===== RELEASE CONTENTS ====="
+
+          find release -type f -exec ls -lh {} \;
+
+          tar -czf a11q-rtl8188fu-package.tar.gz release
+
+          test -s a11q-rtl8188fu-package.tar.gz
+
+      # 16. Upload build artifacts
+      - name: Upload RTL8188FU build artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: a11q-rtl8188fu-build
+          path: |
+            driver/rtl8188fu.ko
+            driver/firmware/rtl8188fufw.bin
+            a11q-rtl8188fu-package.tar.gz
+            module-vermagic.txt
+            module-aliases.txt
+            kernel-release.txt
+          if-no-files-found: error
+          compression-level: 9
+          retention-days: 30
